@@ -536,6 +536,16 @@ class Scheduler:
             self.partial_prefill_budget_lookup_list[i] = (
                 scheduler_config.max_num_batched_tokens // i)
 
+        # Optional hook to decide whether a request can be scheduled.
+        # Signature: Callable[[str], bool], where the arg is request_id.
+        self.can_schedule_hook: Optional[Callable[[str], bool]] = None
+
+    def _is_schedulable(self, seq_group: SequenceGroup) -> bool:
+        """Apply optional scheduling hook to gate seq_group scheduling."""
+        if self.can_schedule_hook is None:
+            return True
+        return bool(self.can_schedule_hook(seq_group.request_id))
+
     @property
     def next_cache_id(self):
         return (self.cache_id + 1) % self.num_cache_iters
@@ -700,8 +710,16 @@ class Scheduler:
 
         running_queue = self.running
         assert len(self._async_stopped) == 0
+        checked_blocked = 0
         while running_queue:
             seq_group = running_queue[0]
+            if not self._is_schedulable(seq_group):
+                running_queue.rotate(-1)
+                checked_blocked += 1
+                if checked_blocked >= len(running_queue):
+                    break
+                continue
+            checked_blocked = 0
             # We discard the cached tokens info here because we don't need it
             # for running sequence:
             #   1. If a sequence is running with chunked prefill, the cached
@@ -856,6 +874,10 @@ class Scheduler:
         leftover_swapped: Deque[SequenceGroup] = deque()
         while swapped_queue:
             seq_group = swapped_queue[0]
+            if not self._is_schedulable(seq_group):
+                leftover_swapped.appendleft(seq_group)
+                swapped_queue.popleft()
+                continue
 
             # If the sequence group cannot be swapped in, stop.
             is_prefill = seq_group.is_prefill()
@@ -990,6 +1012,11 @@ class Scheduler:
 
         if waiting_queue:
             seq_group = waiting_queue.popleft()
+            if not self._is_schedulable(seq_group):
+                waiting_queue.appendleft(seq_group)
+                self.waiting = deque(sorted(waiting_queue, key=self._get_priority))
+                self.running = running_queue
+                return force_preemption_count
             num_new_seqs = seq_group.get_max_num_running_seqs()
             num_new_tokens_uncached, _ = \
                 self._get_num_new_uncached_and_cached_tokens(
@@ -1084,6 +1111,10 @@ class Scheduler:
         leftover_waiting_sequences: Deque[SequenceGroup] = deque()
         while self._passed_delay(time.time()) and waiting_queue:
             seq_group = waiting_queue[0]
+            if not self._is_schedulable(seq_group):
+                leftover_waiting_sequences.appendleft(seq_group)
+                waiting_queue.popleft()
+                continue
 
             waiting_seqs = seq_group.get_seqs(status=SequenceStatus.WAITING)
             assert len(waiting_seqs) == 1, (
